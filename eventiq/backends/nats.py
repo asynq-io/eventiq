@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from abc import ABC
 from typing import TYPE_CHECKING, Annotated, Any
@@ -11,8 +12,13 @@ from nats.aio.msg import Msg as NatsMsg
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js import JetStreamContext, api
 from nats.js.api import ConsumerConfig
-from nats.js.errors import APIError, KeyNotFoundError, NotFoundError
-from pydantic import AnyUrl, Field, NonNegativeFloat, UrlConstraints
+from nats.js.errors import (
+    APIError,
+    KeyNotFoundError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
+from pydantic import AnyUrl, Field, NonNegativeFloat, NonNegativeInt, UrlConstraints
 
 from eventiq.broker import R, UrlBroker
 from eventiq.exceptions import BrokerError
@@ -37,6 +43,8 @@ class JetStreamSettings(NatsSettings):
     kv_options: dict[str, Any] = Field({})
     poll_interval: NonNegativeFloat = 0.0
     heartbeat: NonNegativeFloat = 0.1
+    fetch_retry_attempts: NonNegativeInt = 3
+    fetch_retry_delay: NonNegativeFloat = 0.1
 
 
 if TYPE_CHECKING:
@@ -171,11 +179,16 @@ class JetStreamBroker(
         fetch calls in the sender loop.
     :param heartbeat: heartbeat interval (in seconds) for pull-subscription fetch
         calls in the sender loop.
+    :param fetch_retry_attempts: consecutive retries of a fetch answered with
+        503 no responders (e.g. by a cluster node that does not know a just created
+        consumer yet) before the sender fails.
+    :param fetch_retry_delay: delay (in seconds) before retrying such a fetch.
     :param kwargs: all other options for base classes NatsBroker, Broker.
     """
 
     Settings = JetStreamSettings
     kv_error = "KeyVal not initialized"
+    in_progress_warning_ratio = 0.8
 
     def __init__(
         self,
@@ -184,6 +197,8 @@ class JetStreamBroker(
         kv_options: dict[str, Any] | None = None,
         poll_interval: float = 0.0,
         heartbeat: float = 0.1,
+        fetch_retry_attempts: int = 3,
+        fetch_retry_delay: float = 0.1,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -192,6 +207,8 @@ class JetStreamBroker(
         self.kv_options = kv_options or {}
         self.poll_interval = poll_interval
         self.heartbeat = heartbeat
+        self.fetch_retry_attempts = fetch_retry_attempts
+        self.fetch_retry_delay = fetch_retry_delay
         self._kv: KeyValue | None = None
         self._held_by_reply: dict[str, dict[str, NatsMsg]] = {}
 
@@ -283,10 +300,7 @@ class JetStreamBroker(
                 config_kwargs[key] = consumer.options[key]
                 explicit_fields.add(key)
         config = ConsumerConfig(**config_kwargs)
-        in_progress_interval = self._get_in_progress_interval(consumer, timeout)
-        fetch_timeout = consumer.options.get("fetch_timeout", 10)
-        heartbeat = consumer.options.get("heartbeat", self.heartbeat)
-        poll_interval = consumer.options.get("poll_interval", self.poll_interval)
+        in_progress = self._get_in_progress_timing(consumer, timeout)
         subject = self.format_topic(consumer.topic)
         durable = None if consumer.dynamic else f"{group}:{consumer.name}"
         stream = None
@@ -307,35 +321,19 @@ class JetStreamBroker(
         held: dict[str, NatsMsg] = {}
         try:
             async with anyio.create_task_group() as tg:
-                if in_progress_interval is not None:
+                if in_progress is not None:
                     tg.start_soon(
                         self._send_in_progress,
                         consumer.name,
                         held,
-                        in_progress_interval,
+                        *in_progress,
                     )
-                async with send_stream:
-                    while True:
-                        try:
-                            stats = send_stream.statistics()
-                            batch = stats.tasks_waiting_receive + (
-                                stats.max_buffer_size - stats.current_buffer_used
-                            )
-                            if batch <= 0:
-                                await asyncio.sleep(0.1)
-                                continue
-                            self.logger.debug("Fetching %d messages", batch)
-                            messages = await subscription.fetch(
-                                batch=int(batch),
-                                timeout=fetch_timeout,
-                                heartbeat=heartbeat,
-                            )
-                            for message in messages:
-                                self._hold(held, message)
-                                await send_stream.send(message)
-                        except NatsTimeoutError:
-                            self.logger.debug("Suppressing nats timeout error")
-                        await asyncio.sleep(poll_interval)
+                await self._fetch_messages(
+                    consumer=consumer,
+                    subscription=subscription,
+                    send_stream=send_stream,
+                    held=held,
+                )
         finally:
             buffered_count = send_stream.statistics().current_buffer_used
             buffered = list(held.values())[len(held) - buffered_count :]
@@ -345,8 +343,63 @@ class JetStreamBroker(
                     await subscription.unsubscribe()
             self.logger.info("Stopped sender for consumer: %s", consumer.name)
 
+    async def _fetch_messages(
+        self,
+        consumer: Consumer,
+        subscription: JetStreamContext.PullSubscription,
+        send_stream: MemoryObjectSendStream,
+        held: dict[str, NatsMsg],
+    ) -> None:
+        fetch_timeout = consumer.options.get("fetch_timeout", 10)
+        heartbeat = consumer.options.get("heartbeat", self.heartbeat)
+        poll_interval = consumer.options.get("poll_interval", self.poll_interval)
+        fetch_retry_attempts = consumer.options.get(
+            "fetch_retry_attempts", self.fetch_retry_attempts
+        )
+        fetch_retry_delay = consumer.options.get(
+            "fetch_retry_delay", self.fetch_retry_delay
+        )
+        unavailable = 0
+        async with send_stream:
+            while True:
+                try:
+                    stats = send_stream.statistics()
+                    batch = stats.tasks_waiting_receive + (
+                        stats.max_buffer_size - stats.current_buffer_used
+                    )
+                    if batch <= 0:
+                        await asyncio.sleep(0.1)
+                        continue
+                    self.logger.debug("Fetching %d messages", batch)
+                    messages = await subscription.fetch(
+                        batch=int(batch),
+                        timeout=fetch_timeout,
+                        heartbeat=heartbeat,
+                    )
+                    for message in messages:
+                        self._hold(held, message)
+                        await send_stream.send(message)
+                except NatsTimeoutError:
+                    self.logger.debug("Suppressing nats timeout error")
+                except ServiceUnavailableError:
+                    unavailable += 1
+                    if unavailable > fetch_retry_attempts:
+                        raise
+                    self.logger.warning(
+                        "Fetch for consumer %s got no responders (retry %d of %d)",
+                        consumer.name,
+                        unavailable,
+                        fetch_retry_attempts,
+                    )
+                    await asyncio.sleep(fetch_retry_delay)
+                    continue
+                unavailable = 0
+                await asyncio.sleep(poll_interval)
+
     @staticmethod
-    def _get_in_progress_interval(consumer: Consumer, timeout: float) -> float | None:
+    def _get_in_progress_timing(
+        consumer: Consumer, timeout: float
+    ) -> tuple[float, float] | None:
         ack_wait = to_float(consumer.options.get("ack_wait"))
         interval = to_float(consumer.options.get("in_progress_interval"))
         if ack_wait is None:
@@ -370,7 +423,7 @@ class JetStreamBroker(
                 f"than 0 and lower than ack_wait ({ack_wait})"
             )
             raise ValueError(msg)
-        return interval
+        return interval, ack_wait
 
     async def _sync_consumer_config(
         self, *, stream: str, durable: str, config: ConsumerConfig, fields: set[str]
@@ -407,19 +460,31 @@ class JetStreamBroker(
         }
 
     async def _send_in_progress(
-        self, consumer_name: str, held: dict[str, NatsMsg], interval: float
+        self,
+        consumer_name: str,
+        held: dict[str, NatsMsg],
+        interval: float,
+        ack_wait: float,
     ) -> None:
         last_beat = time.monotonic()
         while True:
             await anyio.sleep(interval)
             now = time.monotonic()
-            delay = now - last_beat - interval
-            if delay > interval:
-                self.logger.warning(
-                    "In-progress for consumer %s sent %.1f seconds late, "
-                    "the event loop was blocked",
+            gap = now - last_beat
+            if gap >= ack_wait * self.in_progress_warning_ratio:
+                level, note = (
+                    (logging.ERROR, "past ack_wait, messages may be redelivered")
+                    if gap >= ack_wait
+                    else (logging.WARNING, "close to ack_wait")
+                )
+                self.logger.log(
+                    level,
+                    "In-progress for consumer %s sent %.1f seconds after the "
+                    "previous one, %s (ack_wait %.1f seconds)",
                     consumer_name,
-                    delay,
+                    gap,
+                    note,
+                    ack_wait,
                 )
             last_beat = now
             for message in list(held.values()):
